@@ -28,3 +28,36 @@ else{var r=slot.getBoundingClientRect(),b=3*r.width/312;box.style.display='block
 box.style.left=(r.left+b)+'px';box.style.top=r.top+'px';box.style.width=(r.width-b)+'px';box.style.height=r.height+'px';}
 requestAnimationFrame(place);}
 place();})();
+/* ===== YouTube "Subscribe" animation in the middle of the CRR / RRR line =====
+   URL options:  ?nosub (turn off)   ?subevery=30 (seconds between plays, default 25)   ?subname=My%20Channel (optional label)
+   Lives outside the live-refreshed markup (like the facecam), so the animation never restarts when the score updates. */
+(function(){
+var q=new URLSearchParams(location.search);if(q.has('nosub'))return;
+var every=Math.max(10,+q.get('subevery')||25)*1000,name=q.get('subname')||'';
+var box=document.createElement('div');box.id='subfx';
+box.innerHTML='<div class="sf-wrap"><div class="sf-in"><div class="sf-yt"></div><div class="sf-name"></div>'+
+'<div class="sf-bw"><div class="sf-btn"><span class="sf-l1">SUBSCRIBE</span><span class="sf-l2">SUBSCRIBED</span></div>'+
+'<i class="sf-rip"></i>'+
+'<svg class="sf-cur" viewBox="0 0 24 24"><path d="M4 2l15 9-6.5 1.6L16 20l-3 1.3-3.4-7.3L5 18z" fill="#fff" stroke="#000" stroke-width="1.4" stroke-linejoin="round"/></svg></div>'+
+'<span class="sf-bell">\uD83D\uDD14</span></div></div>';
+box.querySelector('.sf-name').textContent=name;
+document.body.appendChild(box);
+var wrap=box.firstChild,W=name?470:320; /* design width in stage pixels */
+function place(){
+  var slot=document.querySelector('.rates'),st=document.querySelector('.stage');
+  if(!slot||!st){box.style.display='none';}
+  else{
+    var r=slot.getBoundingClientRect(),sr=st.getBoundingClientRect(),s=sr.width/1380,w=W*s,h=r.height-3*s; /* minus the row's bottom border */
+    box.style.display='block';
+    box.style.left=(r.left+(r.width-w)/2)+'px';box.style.top=r.top+'px';box.style.width=w+'px';box.style.height=h+'px';
+    wrap.style.width=W+'px';wrap.style.height=(h/s)+'px';wrap.style.transform='scale('+s+')';
+  }
+  requestAnimationFrame(place);
+}
+place();
+function play(){
+  box.classList.remove('play');void box.offsetWidth;box.classList.add('play');
+  setTimeout(function(){box.classList.remove('play');},7200);
+}
+setTimeout(play,3000);setInterval(play,every);
+})();

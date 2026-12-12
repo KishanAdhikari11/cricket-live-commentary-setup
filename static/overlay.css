@@ -21,6 +21,7 @@ border:4px solid #fff;overflow:hidden;flex:none;font-size:44px;text-shadow:0 2px
 .ballbox{position:relative;margin:22px 0;background:#000;border:2px solid #444;display:flex;align-items:center;justify-content:center;overflow:hidden}
 .lbl{position:relative;z-index:2;font-size:84px;letter-spacing:.04em;animation:pop .45s ease-out;max-width:100%;text-align:center;white-space:nowrap;padding-left:.04em;margin:0 auto}
 .lbl-s{font-size:52px}
+.lbl-xs{font-size:38px;letter-spacing:.02em}
 .event-fx{position:absolute;inset:0;display:none;overflow:hidden;pointer-events:none}
 .ballbox.fx-four .fx-four,.ballbox.fx-six .fx-six,.ballbox.fx-wicket .fx-wicket{display:block}
 .event-fx b{position:absolute;z-index:4;left:0;right:0;bottom:7px;text-align:center;font-size:20px;letter-spacing:.16em;
@@ -65,7 +66,8 @@ transform-origin:right;opacity:0}
 .l-DOTBALL,.l-1RUN,.l-2RUNS,.l-3RUNS,.l-5RUNS,.l-7RUNS{color:#a3e635}
 @keyframes pop{0%{transform:scale(.6);opacity:0}100%{transform:scale(1);opacity:1}}
 /* plain BALL label: slow zoom in / zoom out for some tension */
-.l-BALL{animation:pop .45s ease-out,ballzoom 1.6s ease-in-out .45s infinite;text-shadow:0 0 0 #fff0}
+.l-INNINGSBREAK{color:#fbbf24}
+.l-BALL,.l-OVER,.l-INNINGSBREAK{animation:pop .45s ease-out,ballzoom 1.6s ease-in-out .45s infinite;text-shadow:0 0 0 #fff0}
 @keyframes ballzoom{0%,100%{transform:scale(1);text-shadow:0 0 0 #ffffff00}50%{transform:scale(1.22);text-shadow:0 0 22px #ffffffaa}}
 
 /* ---- facecam box (4th column of the players row) ---- */
@@ -180,3 +182,89 @@ animation:wtspin 26s linear infinite}
 .wt-toss{font-size:24px;color:#cfe0ff}
 .waiting{padding:90px 40px;text-align:center;font-size:54px}.waiting small{display:block;font-size:24px;margin-top:14px;opacity:.7}
 .yet{font-size:40px;color:#cbd5e1;letter-spacing:.1em}
+
+/* ===== additions: bigger win-probability card (same overall height as the original) ===== */
+.cl{grid-template-rows:38px 1fr}              /* slim heading strip on top, win card gets the taller row */
+.cl .info{font-size:20px}
+.win{position:relative;background:linear-gradient(180deg,#0b2d6b,#07204d)}
+.wnames{padding:0 18px;font-size:26px;letter-spacing:.05em}
+.wnames span{display:flex;align-items:baseline;gap:8px}
+.wnames b{font-size:50px;line-height:1;margin:0;text-shadow:0 3px 12px #000b}
+.wnames span:first-child b{color:#4ade80}
+.wnames span:last-child b{color:#ff6b6b}
+.wbar{position:relative;height:30px;gap:4px;background:#020a1c;border-top:3px solid #cfe0ff}
+.wbar i{position:relative;overflow:hidden}
+.wbar i::after{content:"";position:absolute;top:0;bottom:0;width:40%;left:-50%;
+background:linear-gradient(90deg,#fff0,#ffffff55,#fff0);animation:wshine 3.2s ease-in-out infinite}
+@keyframes wshine{0%{left:-50%}60%,100%{left:120%}}
+.wl{background:linear-gradient(180deg,#4ade80,#16a34a)}
+.wr{background:linear-gradient(180deg,#ff6b6b,#b91c1c)}
+
+/* ===== additions: YouTube subscribe animation, drawn in the middle of the CRR / RRR line ===== */
+#subfx{position:fixed;z-index:40;pointer-events:none;overflow:hidden;display:none}
+#subfx .sf-wrap{transform-origin:top left}
+#subfx .sf-in{position:relative;width:100%;height:100%;opacity:0;display:flex;align-items:center;justify-content:center;
+gap:14px;background:#07204d;font-family:Oswald,"Roboto Condensed","Arial Narrow",sans-serif;
+font-weight:700;color:#fff;text-transform:uppercase}
+#subfx.play .sf-in{animation:sfPanel 7s ease both}
+.sf-yt{position:relative;width:46px;height:33px;border-radius:9px;background:#f00;flex:none;box-shadow:0 3px 10px #0008}
+.sf-yt::after{content:"";position:absolute;left:18px;top:9px;border-left:13px solid #fff;border-top:7.5px solid transparent;border-bottom:7.5px solid transparent}
+.sf-name{font-size:22px;letter-spacing:.06em;max-width:130px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sf-name:empty{display:none}
+.sf-bw{position:relative;flex:none}
+.sf-btn{position:relative;display:grid;place-items:center;min-width:176px;height:38px;padding:0 20px;border-radius:20px;
+background:#e00;font-size:23px;letter-spacing:.08em;box-shadow:0 3px 10px #0009}
+.sf-btn span{grid-area:1/1;white-space:nowrap}
+.sf-l2{opacity:0}
+#subfx.play .sf-btn{animation:sfBtn 7s ease both}
+#subfx.play .sf-l1{animation:sfL1 7s step-end both}
+#subfx.play .sf-l2{animation:sfL2 7s step-end both}
+.sf-rip{position:absolute;left:50%;top:50%;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;border:3px solid #fff;opacity:0}
+#subfx.play .sf-rip{animation:sfRip 7s ease-out both}
+.sf-cur{position:absolute;right:22px;top:16px;width:24px;height:24px;opacity:0;filter:drop-shadow(0 2px 3px #000a)}
+#subfx.play .sf-cur{animation:sfCur 7s ease-in-out both}
+.sf-bell{font-size:32px;line-height:1;opacity:0;transform-origin:50% 8%;flex:none}
+#subfx.play .sf-bell{animation:sfBell 7s ease both}
+
+@keyframes sfPanel{0%{opacity:0;transform:translateY(10px)}7%,91%{opacity:1;transform:none}100%{opacity:0;transform:translateY(-6px)}}
+@keyframes sfBtn{
+  0%,6%{transform:scale(1);background:#e00}
+  14%{transform:scale(1.06)}20%{transform:scale(1)}
+  28%{transform:scale(1.06)}34%{transform:scale(1)}
+  37%{transform:scale(1.08)}39%{transform:scale(.9);background:#e00}
+  40%{background:#3b3b3b}42%{transform:scale(1.04)}46%,100%{transform:scale(1);background:#3b3b3b}}
+@keyframes sfL1{0%{opacity:1}40%,100%{opacity:0}}
+@keyframes sfL2{0%{opacity:0}40%,100%{opacity:1}}
+@keyframes sfRip{0%,38%{opacity:0;transform:scale(.3)}39%{opacity:.9;transform:scale(.3)}52%,100%{opacity:0;transform:scale(5)}}
+@keyframes sfCur{
+  0%,8%{opacity:0;transform:translate(110px,60px)}
+  14%{opacity:1}
+  36%{opacity:1;transform:translate(0,0)}
+  39%{transform:translate(0,0) scale(.82)}
+  42%{transform:translate(0,0) scale(1)}
+  52%{opacity:1;transform:translate(0,0)}
+  60%,100%{opacity:0;transform:translate(30px,30px)}}
+@keyframes sfBell{
+  0%,41%{opacity:0;transform:scale(.2) rotate(0)}
+  46%{opacity:1;transform:scale(1.3) rotate(0)}
+  50%{transform:scale(1) rotate(0)}
+  53%{transform:rotate(26deg)}57%{transform:rotate(-24deg)}61%{transform:rotate(20deg)}
+  65%{transform:rotate(-16deg)}69%{transform:rotate(10deg)}73%,100%{opacity:1;transform:rotate(0)}}
+
+/* ===== additions: pre-match screen with toss + playing XI ===== */
+.wt-toss.got{color:#fbbf24;font-size:27px}
+.wt.has-xi{min-height:0;grid-template-rows:74px auto auto 104px 56px}
+.wt.has-xi .wt-main{padding:16px 30px;grid-template-columns:1fr 300px 1fr}
+.wt.has-xi .wt-team{gap:10px}
+.wt.has-xi .wt-team .badge{width:130px;height:130px;border-radius:24px}
+.wt.has-xi .wt-name{font-size:36px}
+.wt.has-xi .wt-vs{font-size:80px}
+.wt.has-xi .wt-cd{font-size:42px;margin-top:4px}
+.wt.has-xi .wt-card{grid-template-rows:36px 1fr}
+.wt.has-xi .wt-v,.wt.has-xi .wt-toss.got{font-size:22px}
+.wt-xi{display:grid;grid-template-columns:1fr 1fr;border-top:3px solid #cfe0ff;background:#06173acc}
+.wt-xi-col{border-right:3px solid #cfe0ff;min-width:0}.wt-xi-col:last-child{border-right:0}
+.wt-xi-col .ph{font-size:24px;height:40px}
+.wt-xi-col ol{margin:0;padding:12px 26px;list-style:none;columns:2;column-gap:34px;counter-reset:n}
+.wt-xi-col li{counter-increment:n;font-size:26px;line-height:1.38;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;break-inside:avoid}
+.wt-xi-col li::before{content:counter(n) ". ";color:#fbbf24;display:inline-block;min-width:1.7em}

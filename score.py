@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 Live cricket scoreboard: pick a match in the terminal, watch it update in your browser.
 No third-party packages needed.
@@ -7,6 +8,7 @@ No third-party packages needed.
     python cricket_scoreboard.py --key 1557 --overs 50   # skip the picker (key = the fixture's "mf" field)
     python cricket_scoreboard.py --interval 5 --port 9000 --no-browser
     python cricket_scoreboard.py --feed-file feed.json   # offline test with a saved feed
+    python cricket_scoreboard.py --key 1557 --overs 50 --ratings team_ratings.json   # team-strength aware win %
 
 Views:  /overlay (TV-style broadcast, add ?transparent or ?chroma for OBS)   /dashboard (full stats page)
 Styling lives in ./static (dashboard.css, overlay.css, live.js, overlay.js) in the split version.
@@ -22,6 +24,8 @@ import time
 import urllib.request
 import webbrowser
 import zlib
+import random
+from functools import lru_cache
 import datetime
 import http.server as httpserver
 from collections import OrderedDict
@@ -55,6 +59,9 @@ def asset(name):
     return (ASSETS_DIR / name).read_text(encoding="utf-8")
 
 
+# --------------------------------------------------------------------------- #
+# Fetching
+# --------------------------------------------------------------------------- #
 def http(url, payload=None, extra=None, timeout=15):
     headers = dict(HEADERS)
     data = None
@@ -158,6 +165,9 @@ def fetch_names(keys):
     return {p["f_key"]: re.sub(r"\s+", " ", p["n"]).strip() for p in resp.get("p", [])}
 
 
+# --------------------------------------------------------------------------- #
+# Parsing helpers
+# --------------------------------------------------------------------------- #
 def parse_tsl(tsl):
     """'UGN 143-10 (42.2)' -> ('UGN', 143, 10, '42.2')"""
     m = re.match(r"^(\S+)\s+(\d+)-(\d+)\s+\(([\d.]+)\)", tsl or "")
@@ -211,6 +221,9 @@ def build_model(events):
     return ev, OrderedDict(sorted(innings.items(), key=lambda kv: str(kv[0]).zfill(4))), result
 
 
+# --------------------------------------------------------------------------- #
+# HTML pieces
+# --------------------------------------------------------------------------- #
 def esc(x):
     return html.escape("" if x is None else str(x))
 
@@ -612,22 +625,7 @@ def innings_stats(inn, names):
     bnames = {o.get("bf"): o.get("bowler") for o in inn["overs"] if o.get("bf") and o.get("bowler")}
     bowlers = []
     for bk in {b.get("bf") for b in balls if b.get("bf")}:
-        w_, r_, bl_, base = 0, 0, 0, 0
-        mine = [o for o in inn["overs"] if o.get("bf") == bk and o.get("bd")]
-        if mine:
-            mm = re.match(r"(\d+)-(\d+)\(([\d.]+)\)", mine[-1]["bd"])
-            if mm:
-                w_, r_, bl_, base = int(mm[1]), int(mm[2]), overs_to_balls(mm[3]), mine[-1].get("id", 0)
-        for b in balls:
-            if b.get("bf") == bk and b.get("id", 0) > base:
-                pb = parse_ball(b.get("b"))
-                r_ += pb["bowl"]
-                bl_ += 1 if pb["legal"] else 0
-                w_ += 1 if pb["wkt"] else 0
-        if wk_ev:
-            w_ = wk_ev.get(bk, 0)
-        elif inn["wkts"] and not nonrun:
-            w_ = 0
+        w_, r_, bl_ = bowler_figures(inn, bk, balls[-1].get("on") if balls else None)
         maid = sum(1 for (on, k2), (lg, rn) in per_over.items() if k2 == bk and lg >= 6 and rn == 0)
         bowlers.append(dict(key=bk, name=names.get(bk) or bnames.get(bk) or bk, w=w_, r=r_,
                             ov=f"{bl_ // 6}.{bl_ % 6}", balls=bl_, eco=(r_ / (bl_ / 6)) if bl_ else 0.0,
@@ -658,7 +656,7 @@ def match_leaders(sts):
         for b in st["bat"]:
             bats.append(dict(b, team=st["short"], side=i))
             q = perf.setdefault(b["key"], dict(key=b["key"], name=b["name"], team=st["short"], side=i,
-                                               r=0, b=0, w=0, wr=0, wov="", )) 
+                                               r=0, b=0, w=0, wr=0, wov="", ))
             q["r"] += b["r"]
             q["b"] += b["b"]
         for w in st["bowl"]:
@@ -874,7 +872,7 @@ def manhattan_svg(sts, max_overs):
             f'<span><i class="wdot"></i>Wicket</span></span></div><svg viewBox="0 0 {W} {H}" class="chart">{out}</svg></section>')
 
 
-def live_status(m, max_overs):
+def live_status(m, max_overs, opp=None):
     """(headline, sub-line, win-bar html) for the hero while the match is on."""
     if not m:
         return "", "", ""
@@ -882,7 +880,7 @@ def live_status(m, max_overs):
     bar = ""
     if "win" in m:
         cp = max(1, min(99, round(m["win"] * 100)))
-        bar = (f'<div class="wp"><div class="wpn"><span>{esc(m["oth"])} <b>{100 - cp}%</b></span>'
+        bar = (f'<div class="wp"><div class="wpn"><span>{esc(opp or m["oth"])} <b>{100 - cp}%</b></span>'
                f'<span><b>{cp}%</b> {cur}</span></div><div class="wpb"><i style="flex:{100 - cp}"></i>'
                f'<i class="r" style="flex:{cp}"></i></div></div>')
     if m["chase"]:
@@ -901,8 +899,7 @@ def live_status(m, max_overs):
         sub = ""
         bowled = overs_to_balls(m["ovs"])
         if max_overs and m["wk"] < 10 and 0 < bowled < max_overs * 6:
-            proj = round(m["runs"] + m["crr"] * (max_overs * 6 - bowled) / 6)
-            sub = f'PROJECTED {proj} AT CURRENT RATE'
+            sub = f'PROJECTED {project_score(m["runs"], m["wk"], bowled, max_overs)}'
     return head, sub, bar
 
 
@@ -1051,10 +1048,11 @@ def render_body(events, names, teamnames, match_key, heading="", max_overs=None)
             teams.insert(0, dict(short=mr[1], name=team_name(mr[1]), fkey=TEAMS.get(mr[1], {}).get("fkey"),
                                  runs=last["runs"] + int(mr[2]), wk=10, ovs="", crr=0.0, note="(from result)"))
     try:
-        m = overlay_model(innings, result, names, max_overs)
+        m = overlay_model(innings, result, names, max_overs, teamnames)
     except Exception:
         m = None
-    live = live_status(m, max_overs) if not result else None
+    opp = (m["oth"] or abbr(opposition_team(innings, teamnames, heading, m["cur"])[0])) if m else None
+    live = live_status(m, max_overs, opp) if not result else None
     mx = max([b["r"] for s in sts for b in s["bat"]] + [1])
     target = (m["target"] if m and m.get("chase") else None)
     cards = []
@@ -1155,18 +1153,83 @@ def infer_overs(f):
 
 
 def overs_from_sv3(sv):
-    """Real overs per side from getSV3, e.g. {"C": "18 Overs per side match"} or pr.ps[0].ov = "18 Overs"."""
+    """Real overs per side from getSV3, e.g. {"C": "18 Overs per side match"}."""
     if not isinstance(sv, dict):
         return None
-    cands = [sv.get("C")]
-    ps = (sv.get("pr") or {}).get("ps")
-    if isinstance(ps, list):
-        cands += [x.get("ov") for x in ps if isinstance(x, dict)]
-    for t in cands:
-        mm = re.search(r"(\d+)\s*overs?\b", str(t or ""), re.I)
-        if mm and 1 <= int(mm[1]) <= 100:
-            return int(mm[1])
+    mm = re.search(r"(\d+)\s*overs?\b", str(sv.get("C") or ""), re.I)
+    return int(mm[1]) if mm and 1 <= int(mm[1]) <= 100 else None
+
+
+# --- pre-match details (toss + playing XI), pulled from the getSV3 response without relying on exact field names ---
+_NAME_KEYS = ("n", "name", "pn", "fn", "fullName", "full_name", "player_name", "playerName", "pfn")
+_KEY_KEYS = ("pf", "f_key", "fkey", "pkey", "player_fkey", "pfkey")
+_XI_RANK = ((re.compile(r"xi|playing|line.?up", re.I), 2), (re.compile(r"squad|players?$|team", re.I), 1))
+
+
+def _walk(o, path=()):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield from _walk(v, path + (str(k),))
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            yield from _walk(v, path + (str(i),))
+    else:
+        yield path, o
+
+
+def _player_item(it):
+    """(name, f_key) for a list entry that looks like a player, else None."""
+    if isinstance(it, str):
+        t = " ".join(it.split())
+        return (t, None) if 2 < len(t) < 40 and not t.isdigit() else None
+    if isinstance(it, dict):
+        name = next((" ".join(str(it[k]).split()) for k in _NAME_KEYS if isinstance(it.get(k), str) and it[k].strip()), "")
+        key = next((it[k] for k in _KEY_KEYS if isinstance(it.get(k), str) and it[k]), None)
+        if name or key:
+            return (name, key)
     return None
+
+
+def find_toss(sv):
+    """Toss sentence such as 'Nepal won the toss and elected to bat', wherever the feed puts it."""
+    fallback = ""
+    for path, val in _walk(sv):
+        if not isinstance(val, str):
+            continue
+        v = " ".join(val.split())
+        if not v or len(v) > 160 or v.isdigit():
+            continue
+        low = v.lower()
+        in_key = any("toss" in p.lower() for p in path if not p.isdigit())
+        if "toss" in low or (in_key and " " in v):
+            if re.search(r"won|elected|opt|chose|bat|bowl|field", low):
+                return v
+            fallback = fallback or v
+    return fallback
+
+
+def find_xi(sv):
+    """Up to two lists of (name, f_key): the playing XIs (or the best squad-like lists if no XI is published yet)."""
+    found = []
+
+    def rec(o, path):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                rec(v, path + (str(k),))
+        elif isinstance(o, list):
+            items = [_player_item(x) for x in o]
+            if 9 <= len(o) <= 18 and all(items):
+                score = max((sc for pat, sc in _XI_RANK for p in path if not p.isdigit() and pat.search(p)), default=0)
+                if score:
+                    found.append((score, items))
+                return
+            for i, v in enumerate(o):
+                rec(v, path + (str(i),))
+    rec(sv, ())
+    if not found:
+        return []
+    top = max(sc for sc, _ in found)
+    return [items for sc, items in found if sc == top][:2]
 
 
 def overs_to_balls(o):
@@ -1206,18 +1269,268 @@ def short_name(n):
     return f"{parts[0][0]} {' '.join(parts[1:])}" if len(parts) > 1 else (parts[0] if parts else "")
 
 
-def chase_win_prob(need, left, wk):
-    """Rough estimate only (not from the API): logistic on required rate vs. what the wickets in hand allow."""
+# --------------------------------------------------------------------------- #
+# Team ratings (optional): a small scoring edge for the stronger side
+# --------------------------------------------------------------------------- #
+RATINGS = {}  # lower-case team name -> rating (1500 = average); loaded from --ratings file
+
+
+def load_ratings(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        RATINGS.clear()
+        RATINGS.update({str(k).strip().lower(): float(v) for k, v in data.items()})
+        print(f"  loaded {len(RATINGS)} team ratings", flush=True)
+    except Exception as exc:
+        print(f"[warn] could not load ratings: {exc}", file=sys.stderr)
+
+
+def rating_edge(bat_name, bowl_name):
+    """Batting-side scoring edge in [-0.10, +0.10] from the rating gap. 0 if neither side is rated."""
+    rb = RATINGS.get((bat_name or "").strip().lower())
+    rw = RATINGS.get((bowl_name or "").strip().lower())
+    if rb is None and rw is None:
+        return 0.0
+    return 0.10 * math.tanh(((rb or 1500) - (rw or 1500)) / 300)
+
+
+# --------------------------------------------------------------------------- #
+# Win probability: ball-by-ball simulation of the rest of the innings
+# --------------------------------------------------------------------------- #
+_RUNS = (0, 1, 2, 3, 4, 6)
+_RUN_W = (.40, .33, .075, .012, .115, .06)   # neutral shot mix, tilted per ball to hit the wanted scoring rate
+_EXTRA_P = 0.045                              # wides / no-balls: +1 run, ball not used
+_CDF = {}
+
+
+def _bat_cdf(mean):
+    """Cumulative distribution of runs off the bat (0,1,2,3,4,6) whose mean is `mean`."""
+    key = max(2, min(int(round(mean * 50)), 170))
+    if key not in _CDF:
+        lo, hi = -4.0, 4.0
+        for _ in range(40):
+            lam = (lo + hi) / 2
+            ws = [w * math.exp(lam * k) for w, k in zip(_RUN_W, _RUNS)]
+            if sum(w * k for w, k in zip(ws, _RUNS)) / sum(ws) < key / 50:
+                lo = lam
+            else:
+                hi = lam
+        ws = [w * math.exp(lo * k) for w, k in zip(_RUN_W, _RUNS)]
+        acc, cdf = 0.0, []
+        for w in ws:
+            acc += w / sum(ws)
+            cdf.append(acc)
+        _CDF[key] = cdf
+    return _CDF[key]
+
+
+def _par_rpo(M):
+    """Typical first-innings run rate for an M-over match."""
+    if M <= 10:
+        return 9.0
+    if M <= 20:
+        return 9.0 - (M - 10) * 0.12
+    return 7.8 - (min(M, 50) - 20) * 2.2 / 30
+
+
+def _phase_table(M):
+    """Scoring-rate multiplier for each ball of the innings (slow middle, fast finish), averaging 1."""
+    total = M * 6
+    pw_end = 0.3 if M <= 20 else 0.2
+    raw = []
+    for b in range(total):
+        x = b / total
+        v = 0.82 + 0.20 * x + 0.42 * x ** 4
+        if x < pw_end:
+            v += 0.12 if M <= 20 else 0.05
+        raw.append(v)
+    nc = sum(raw) / total
+    return [v / nc for v in raw]
+
+
+def _hazard(w):
+    return 0.85 if w < 3 else 1.0 if w < 6 else 1.15 if w < 7 else 1.35
+
+
+@lru_cache(maxsize=8)
+def _calibration(M):
+    """Scale so that an average side, simulated from ball one, finishes near the par total (wickets cost runs)."""
+    mean = _simulate(0, 0, 0, M, 0, 0, _cal=False)[1]
+    return min(max(_par_rpo(M) * M / mean, 0.9), 1.5) if mean else 1.0
+
+
+@lru_cache(maxsize=64)
+def _simulate(runs, wk, bowled, M, target, edge_pct=0, _cal=True):
+    """Returns (win_probability_for_the_batting_team, mean_final_total, finals_list_or_None).
+    edge_pct = team-quality scoring edge of the batting side, in percent (e.g. 4 = +4%)."""
+    total = M * 6
+    ph = _phase_table(M)
+    par = _par_rpo(M)
+    base = par
+    if target:  # conditions: a big first-innings total says the pitch is good
+        base = par * (1 + 0.25 * ((target - 1) / M / par - 1))
+    if _cal:
+        base *= _calibration(M)
+    base *= 1 + edge_pct / 100  # team-quality edge from ratings
+    exp_runs = base / 6 * sum(ph[:bowled])
+    strength = 1.0
+    if bowled > 0 and exp_runs > 0:  # trust this team's own pace more as the innings goes on
+        cred = bowled / (bowled + 0.5 * total)
+        strength = min(max(1 + (runs / exp_runs - 1) * cred, 0.6), 1.7)
+    pw0 = 0.055 if M <= 10 else 0.05 - (min(M, 50) - 10) * 0.023 / 40 if M < 50 else 0.027
+    left0 = total - bowled
+    n = max(500, min(1500, 90000 // max(left0, 1)))
+    rng = random.Random(20260101)  # fixed seed: same state -> same answer, and the bar moves smoothly ball to ball
+    rand, K = rng.random, _RUNS
+    finals, wins = [], 0.0
+    if wk >= 10 or left0 <= 0:
+        finals, n = [runs], 1
+    for _ in range(n if left0 > 0 and wk < 10 else 0):
+        r, w, b = runs, wk, bowled
+        form = math.exp(rng.gauss(0, 0.12))  # this innings' good/bad day (pitch, batting form): widens the spread
+        while b < total and w < 10:
+            mu = base * strength * form * ph[b] / 6
+            pw = pw0 * _hazard(w) * (1 + 0.6 * max(0.0, b / total - 0.8) / 0.2)  # slogging risk at the death
+            if target:
+                need = target - r
+                if need <= 0:
+                    break
+                a = min(max((need / (total - b)) / max(mu, 0.05), 0.7), 2.4)
+                mu *= min(max(a ** 0.35, 0.8), 1.25)
+                pw *= min(max(a ** 1.1, 0.75), 2.4)
+            if w > 5:
+                mu *= max(1 - 0.045 * (w - 5), 0.8)
+            if rand() < _EXTRA_P:
+                r += 1
+                continue
+            b += 1
+            if rand() < pw:
+                w += 1
+                continue
+            cdf = _bat_cdf(max(mu - _EXTRA_P, 0.15) / (1 - pw))
+            u = rand()
+            r += K[next(i for i, c in enumerate(cdf) if u <= c or i == 5)]
+        finals.append(r)
+    if target:
+        for r in finals:
+            wins += 1.0 if r >= target else 0.5 if r == target - 1 else 0.0
+        if not finals:  # innings already over
+            wins = 0.0 if runs < target - 1 else 0.5 if runs == target - 1 else 1.0
+            finals = [runs]
+        return wins / len(finals), sum(finals) / len(finals), None
+    return None, sum(finals) / len(finals), finals
+
+
+# Resources left (D/L-style, % of a fresh 50-over innings) with u overs left and w wickets lost.
+# R(u, w) = R50[w] * (1 - exp(-c[w] * u)) / (1 - exp(-50 * c[w])); constants fitted to the Standard Edition table.
+_R50 = [100, 93.4, 85.1, 74.9, 62.7, 49.0, 34.9, 22.0, 11.9, 4.7]
+_RC = [.0274, .0310, .0355, .0434, .0545, .0731, .1067, .1713, .25, .4]
+
+
+def resources_left(overs_left, wickets_lost):
+    if wickets_lost >= 10 or overs_left <= 0:
+        return 0.0
+    w = int(wickets_lost)
+    return _R50[w] * (1 - math.exp(-_RC[w] * overs_left)) / (1 - math.exp(-50 * _RC[w]))
+
+
+def _analytic_chase(runs, wk, bowled, M, target, edge):
+    """Chase probability from batting resources left (D/L-style): wickets in hand + overs left."""
+    total = M * 6
+    need, left = target - runs, total - bowled
     if need <= 0:
         return 1.0
-    if left <= 0 or wk >= 10:
-        return 0.0
-    rrr = need / (left / 6)
-    cap = 0.6 + 6.2 * math.sqrt((10 - wk) / 10)
-    return 1 / (1 + math.exp(-1.3 * (cap - rrr)))
+    if wk >= 10 or left <= 0:
+        return 0.5 if need == 1 else 0.0
+    par = _par_rpo(M)
+    base = par * (1 + 0.25 * ((target - 1) / M / par - 1)) * (1 + edge)   # pitch read from the target
+    r0, r_left = resources_left(M, 0), resources_left(left / 6, wk)
+    used = r0 - r_left
+    strength = 1.0
+    if bowled > 0 and used > 0:                       # trust own pace more as the innings goes on
+        exp_so_far = base * M * used / r0
+        cred = bowled / (bowled + 0.5 * total)
+        strength = min(max(1 + (runs / exp_so_far - 1) * cred, 0.6), 1.7)
+    exp_rem = base * M * strength * r_left / r0       # expected runs from the resources remaining
+    sd = max(2.2 * math.sqrt(exp_rem), 3.0)
+    z = (need - 0.5 - exp_rem) / sd
+    return 0.5 * math.erfc(z / math.sqrt(2))
 
 
-def overlay_model(innings, result, names, max_overs):
+def win_probability(runs, wk, bowled, max_overs, target=0, edge=0.0):
+    """Chance (0-1) the team batting now wins. `edge` = rating-based scoring edge of the batting side.
+
+    Second innings: 60% ball-by-ball simulation + 40% resource-based (wickets + overs left) model.
+    First innings: simulate the total, then ask how often an average chasing side would fall short of it.
+    An estimate, not an official figure."""
+    if not max_overs or bowled <= 0:
+        return None
+    ep = int(round(edge * 100))
+    if target:
+        sim = _simulate(int(runs), int(wk), int(bowled), int(max_overs), int(target), ep)[0]
+        ana = _analytic_chase(runs, wk, bowled, max_overs, target, edge)
+        return 0.6 * sim + 0.4 * ana
+    _, mean, finals = _simulate(int(runs), int(wk), int(bowled), int(max_overs), 0, ep)
+    par = _par_rpo(max_overs)
+    chase_mean = par * max_overs * (1 + 0.4 * (mean / max_overs / par - 1)) * (1 - edge)  # chasers get the opposite edge
+    sd = max(0.18 * chase_mean, 8.0)
+    return sum(0.5 * (1 + math.erf((t + 0.5 - chase_mean) / (sd * math.sqrt(2)))) for t in finals) / len(finals)
+
+
+def project_score(runs, wickets, balls_bowled, max_overs):
+    """Projected first-innings total that accounts for wickets in hand and the finishing overs.
+
+    Runs scored so far are scaled by the share of batting resources used (like Duckworth-Lewis), then blended with
+    a par scoring rate when little of the innings has been played, so early-innings numbers don't swing wildly."""
+    total = max_overs * 6
+    if not max_overs or wickets >= 10 or balls_bowled <= 0 or balls_bowled >= total:
+        return runs
+    r0 = resources_left(max_overs, 0)
+    r_left = resources_left((total - balls_bowled) / 6, wickets)
+    used = r0 - r_left
+    if used <= 0:
+        return runs
+    par_rate = 7.8 if max_overs <= 20 else 5.6 if max_overs >= 50 else 7.8 - (max_overs - 20) * 2.2 / 30
+    trust = (used / r0) / ((used / r0) + 0.2)          # how much to believe this team's own pace
+    own = runs * r_left / used                          # remaining runs if they keep their pace per resource
+    par = par_rate * max_overs * r_left / r0            # remaining runs for an average side
+    return max(runs, round(runs + trust * own + (1 - trust) * par))
+
+
+def bowler_figures(inn, bk, cur_on=None):
+    """(wickets, runs, legal balls) for bowler `bk` in one innings, counting every ball bowled so far.
+
+    Built from the ball-by-ball events (the same source as the over strip), so the newest ball is always included.
+    The over summaries are only used as a fallback when the ball history is incomplete, and a ball in the current
+    over that is missing its bowler id is credited to the current bowler."""
+    def tally(bs):
+        w = r = n = 0
+        for b in bs:
+            pb = parse_ball(b.get("b"))
+            r += pb["bowl"]
+            n += 1 if pb["legal"] else 0
+            w += 1 if pb["wkt"] else 0
+        return w, r, n
+
+    def run_outs(after=-1):
+        return sum(1 for x in inn["wkts"] if x.get("bf") == bk and x.get("id", 0) > after
+                   and "run out" in str(x.get("wicketDesc", "")).lower())
+
+    mine = [b for b in inn["balls"]
+            if b.get("bf") == bk or (cur_on is not None and b.get("on") == cur_on and not b.get("bf"))]
+    w, r, n = tally(mine)
+    sums = [o for o in inn["overs"] if o.get("bf") == bk and o.get("bd")]
+    if sums:
+        mm = re.match(r"(\d+)-(\d+)\(([\d.]+)\)", sums[-1]["bd"])
+        if mm:
+            sw, sr_, sn, sid = int(mm[1]), int(mm[2]), overs_to_balls(mm[3]), sums[-1].get("id", 0)
+            if tally([b for b in mine if b.get("id", 0) <= sid])[2] < sn:  # earlier balls missing: trust the summary
+                w2, r2, n2 = tally([b for b in mine if b.get("id", 0) > sid])
+                return sw + w2 - run_outs(sid), sr_ + r2, sn + n2
+    return w - run_outs(), r, n
+
+
+def overlay_model(innings, result, names, max_overs, teamnames=None):
     if not innings:
         return None
     keys = list(innings)
@@ -1237,6 +1550,17 @@ def overlay_model(innings, result, names, max_overs):
         mm = re.match(r"^(\S+) won by (\d+) runs", result.get("c", ""))
         if mm and mm[1] != cp[0]:
             m.update(oth=mm[1], oth_runs=runs + int(mm[2]), oth_wk=10)
+
+    # team-quality edge (from --ratings): names of the side batting now and the side bowling
+    teamnames = teamnames or {}
+    bat_name = TEAMS.get(cp[0], {}).get("name", cp[0])
+    if pp:
+        bowl_name = TEAMS.get(pp[0], {}).get("name", pp[0])
+    else:
+        fk = next((b.get("bowl_tfkey") for b in reversed(cur["balls"]) if b.get("bowl_tfkey")), None)
+        bowl_name = teamnames.get(fk, "")
+    edge = rating_edge(bat_name, bowl_name)
+
     if m["oth_runs"] is not None:
         m["chase"] = True
         m["target"] = m["oth_runs"] + 1
@@ -1245,9 +1569,15 @@ def overlay_model(innings, result, names, max_overs):
             m["left"] = max_overs * 6 - bowled
             if not result and m["left"] > 0 and m["need"] > 0:
                 m["rrr"] = m["need"] / (m["left"] / 6)
-            if not result and m["left"] > 0 and wk < 10:
-                m["win"] = chase_win_prob(m["need"], m["left"], wk)
+            if not result and m["left"] > 0 and wk < 10 and m["need"] > 0:
+                wp = win_probability(runs, wk, bowled, max_overs, m["target"], edge=edge)
+                if wp is not None:
+                    m["win"] = wp
         m["chase_over"] = bool(wk >= 10 or (max_overs and m["left"] <= 0))
+    elif max_overs and not result:  # first innings: chance the team batting now ends up winning, from its score so far
+        wp = win_probability(runs, wk, bowled, max_overs, edge=edge)
+        if wp is not None:
+            m["win"] = wp
 
     balls = cur["balls"]
     dismissed = {w.get("player_fkey") for w in cur["wkts"]}
@@ -1286,19 +1616,8 @@ def overlay_model(innings, result, names, max_overs):
         m["wicket_desc"] = ""
 
     if last:
-        bk = last.get("bf")
-        w_, r_, bl_, base = 0, 0, 0, 0
-        mine = [o for o in cur["overs"] if o.get("bf") == bk and o.get("bd")]
-        if mine:
-            mm = re.match(r"(\d+)-(\d+)\(([\d.]+)\)", mine[-1]["bd"])
-            if mm:
-                w_, r_, bl_, base = int(mm[1]), int(mm[2]), overs_to_balls(mm[3]), mine[-1].get("id", 0)
-        for b in balls:
-            if b.get("bf") == bk and b.get("id", 0) > base:
-                pb = parse_ball(b.get("b"))
-                r_ += pb["bowl"]
-                w_ += 1 if pb["wkt"] else 0
-                bl_ += 1 if pb["legal"] else 0
+        bk = last.get("bf") or next((b["bf"] for b in reversed(balls) if b.get("bf")), None)
+        w_, r_, bl_ = bowler_figures(cur, bk, last.get("on"))
         m["bowler"] = dict(key=bk, name=names.get(bk, bk), w=w_, r=r_, ov=f"{bl_ // 6}.{bl_ % 6}",
                            eco=(r_ / (bl_ / 6)) if bl_ else 0.0)
         m["label"] = parse_ball(last.get("b"))["label"]
@@ -1322,10 +1641,13 @@ def overlay_model(innings, result, names, max_overs):
         last_on = last.get("on", 0)
         if sum(parse_ball(t)["legal"] for t in toks(last_on)) >= 6:
             cur_on, cur_t, prev_on = last_on + 1, [], last_on
+            m["idle"] = "OVER"  # over just finished: rest on OVER (not BALL) until the next ball is bowled
         else:
             cur_on, cur_t, prev_on = last_on, toks(last_on), last_on - 1
         m.update(cur_over=cur_on + 1, cur_toks=cur_t, prev_over=prev_on + 1,
                  prev_toks=toks(prev_on) if prev_on >= 0 else [])
+    if not m["chase"] and m.get("label") and (wk >= 10 or (max_overs and bowled >= max_overs * 6)):
+        m["idle"] = "INNINGS BREAK"  # first innings finished (all out / overs done): rest on this instead of BALL / OVER
     fow = []
     for w in cur["wkts"]:
         p = parse_tsl(w.get("tsl"))
@@ -1379,7 +1701,7 @@ def render_overlay(events, names, teamnames, match_key, heading="", max_overs=No
     brk = innings_break_model(innings, result, names, max_overs, teamnames)
     if brk:
         return render_break(brk, heading, max_overs)
-    m = overlay_model(innings, result, names, max_overs)
+    m = overlay_model(innings, result, names, max_overs, teamnames)
     if not m:
         return render_waiting(heading, match_key, info, max_overs)
     title = f"{m['cur']} {m['runs']}-{m['wk']} ({m['ovs']}) · Cricket Live"
@@ -1395,7 +1717,7 @@ def render_overlay(events, names, teamnames, match_key, heading="", max_overs=No
     bowled_now = overs_to_balls(m["ovs"])
     if (max_overs and not result and m["wk"] < 10 and 0 < bowled_now < max_overs * 6
             and not m["chase"]):
-        proj = round(m["runs"] + m["crr"] * (max_overs * 6 - bowled_now) / 6)
+        proj = project_score(m["runs"], m["wk"], bowled_now, max_overs)
         rates += f'<span class="gap"></span>PROJ: <b class="y">{proj}</b>'
     if result:
         need = f'<b class="res">{esc(expand_teams(result.get("c", "")))}</b>'
@@ -1416,8 +1738,9 @@ def render_overlay(events, names, teamnames, match_key, heading="", max_overs=No
     if "win" in m:
         cp = max(1, min(99, round(m["win"] * 100)))
         op = 100 - cp
-        win = (f'<div class="win" title="Estimate from required rate and wickets in hand — not an official figure">'
-               f'<div class="wnames"><span>{esc(m["oth"])} <b>{op}%</b></span><span><b>{cp}%</b> {esc(m["cur"])}</span></div>'
+        win_opp = m["oth"] or abbr(opposition_team(innings, teamnames, heading, m["cur"])[0])  # 1st innings: bowling side
+        win = (f'<div class="win" title="Simulated estimate from score, wickets, overs left, required rate and team ratings — not an official figure">'
+               f'<div class="wnames"><span>{esc(win_opp)} <b>{op}%</b></span><span><b>{cp}%</b> {esc(m["cur"])}</span></div>'
                f'<div class="wbar"><i class="wl" style="flex:{max(op, 1)} 1 0%"></i>'
                f'<i class="wr" style="flex:{max(cp, 1)} 1 0%"></i></div></div>')
 
@@ -1483,8 +1806,8 @@ def render_overlay(events, names, teamnames, match_key, heading="", max_overs=No
     <div class="tm">{ov_badge(m["cur"], cur_fk)}<div><div class="tn">{cur_flag}{esc(m["cur"])}</div>
       <div class="ts">{m["runs"]}-{m["wk"]} <small>({esc(m["ovs"])})</small></div></div></div>
     <div class="ballbox" data-event-kind="{esc(m.get("event_kind", ""))}">
-      <span class="lbl{" lbl-s" if len(m.get("label", "BALL")) > 7 else ""} l-{esc(m.get("label", "BALL")).replace(" ", "")}"
-            data-ball-id="{esc(m.get("ball_id", ""))}" data-event-kind="{esc(m.get("event_kind", ""))}">{esc(m.get("label", "BALL"))}</span>
+      <span class="lbl{" lbl-xs" if len(m.get("label", "BALL")) > 10 else " lbl-s" if len(m.get("label", "BALL")) > 7 else ""} l-{esc(m.get("label", "BALL")).replace(" ", "")}"
+            data-ball-id="{esc(m.get("ball_id", ""))}" data-idle="{esc(m.get("idle", "BALL"))}" data-event-kind="{esc(m.get("event_kind", ""))}">{esc(m.get("label", "BALL"))}</span>
       <div class="event-fx fx-four" aria-hidden="true"><i class="fx-ball"></i><i class="boundary-ring"></i><b>BOUNDARY!</b></div>
       <div class="event-fx fx-six" aria-hidden="true"><i class="fx-ball"></i><i class="six-rays"></i><b>MAXIMUM!</b></div>
       <div class="event-fx fx-wicket" aria-hidden="true"><i class="fx-ball"></i><i class="stumps"><u></u><u></u><u></u><em></em><em></em></i><b>OUT!</b></div>
@@ -1510,6 +1833,8 @@ def render_overlay(events, names, teamnames, match_key, heading="", max_overs=No
 # --------------------------------------------------------------------------- #
 def abbr(name):
     words = re.findall(r"[A-Za-z0-9]+", name or "")
+    if len(words) == 2 and len(words[1]) == 1:  # "Nepal A" -> NEP-A (matches the feed's own short names)
+        return f"{words[0][:3].upper()}-{words[1].upper()}"
     if len(words) >= 2:
         return "".join(w[0] for w in words)[:3].upper()
     return words[0][:3].upper() if words else "TEAM"
@@ -1666,8 +1991,17 @@ def render_waiting(heading, match_key, info, max_overs=None):
     tick = esc(f'WELCOME  ●  {t1} VS {t2}  ●  {series}  ●  SCORES, OVER-BY-OVER AND PLAYER STATS GO LIVE WITH THE FIRST BALL  ●  '
                f'STAY TUNED' if series else
                f'WELCOME  ●  {t1} VS {t2}  ●  SCORES, OVER-BY-OVER AND PLAYER STATS GO LIVE WITH THE FIRST BALL  ●  STAY TUNED')
+    toss = info.get("toss") or ""
+    xi = info.get("xi") or []
+    toss_html = (f'<div class="wt-v wt-toss got">{esc(toss)}</div>' if toss else
+                 '<div class="wt-v wt-toss">UPDATE WILL APPEAR HERE AUTOMATICALLY</div>')
+    xi_html = ""
+    if xi:
+        cols = "".join(f'<div class="wt-xi-col"><div class="ph">{esc(t)} · PLAYING XI</div>'
+                       f'<ol>{"".join(f"<li>{esc(n)}</li>" for n in names)}</ol></div>' for t, names in xi)
+        xi_html = f'<div class="wt-xi">{cols}</div>'
     inner = f"""<div hidden id="meta" data-title="{esc(title)}"></div>
-<div class="stage wt">
+<div class="stage wt{" has-xi" if xi else ""}">
   <div class="wt-top"><span class="wt-pill"><i></i>MATCH STARTING SOON</span>
     <span class="wt-series">{esc(series or heading)}</span><span class="wt-fmt">{esc(fmt or "CRICKET")}</span></div>
   <div class="wt-main">
@@ -1675,10 +2009,11 @@ def render_waiting(heading, match_key, info, max_overs=None):
     <div class="wt-mid"><div class="wt-vs">VS</div>{cd}</div>
     <div class="wt-team">{big_badge(t2, info.get("f2"))}<div class="wt-name">{esc(t2)}</div></div>
   </div>
+  {xi_html}
   <div class="wt-cards">
     <div class="wt-card"><div class="ph">VENUE</div><div class="wt-v">{esc(venue or "TO BE ANNOUNCED")}</div></div>
     <div class="wt-card"><div class="ph">FORMAT</div><div class="wt-v">{esc(fmt_txt)}</div></div>
-    <div class="wt-card"><div class="ph">TOSS</div><div class="wt-v wt-toss">UPDATE WILL APPEAR HERE AUTOMATICALLY</div></div>
+    <div class="wt-card"><div class="ph">TOSS</div>{toss_html}</div>
   </div>
   <div class="ticker"><div class="tk"><span>{tick}</span></div></div>
 </div>"""
@@ -1699,6 +2034,7 @@ class State:
         self.finished = False
         self.lock = threading.Lock()
         self._ov_t, self._ov_warned = 0, False
+        self.pre, self._pre_t, self._pre_warned = {}, 0, False
 
     def refresh_overs(self):
         """Overs per side straight from the match feed, so 18-over / reduced matches are right.
@@ -1716,6 +2052,33 @@ class State:
         if n and n != self.overs:
             print(f"  match is {n} overs per side", flush=True)
             self.overs = n
+
+    def refresh_prematch(self):
+        """Toss + playing XI from getSV3, re-checked every 20s until the first ball, so they appear the moment they are announced."""
+        if self.args.feed_file or time.time() - self._pre_t < 20:
+            return
+        self._pre_t = time.time()
+        try:
+            sv = http(SV3_URL.format(key=self.key))
+        except Exception as exc:
+            if not self._pre_warned:
+                print(f"[warn] could not read toss / playing XI from getSV3: {exc}", file=sys.stderr)
+                self._pre_warned = True
+            return
+        toss, xi = find_toss(sv) or self.pre.get("toss", ""), find_xi(sv) or self.pre.get("xi_raw", [])
+        names = {}
+        need = [k for lst in xi for n, k in lst if not n and k]
+        if need:
+            try:
+                names = fetch_lookup(players=need)["p"]
+            except Exception as exc:
+                print(f"[warn] player-name lookup failed: {exc}", file=sys.stderr)
+        xi_names = [[n for n in ((n or names.get(k, "")) for n, k in lst) if n] for lst in xi]
+        new = dict(toss=toss, xi=xi_names, xi_raw=xi)
+        if new != self.pre:
+            print(f"  pre-match: toss={'yes' if toss else 'not yet'} · XI={[len(x) for x in xi_names] or 'not yet'}"
+                  + ("" if toss or xi_names else "   (if this never fills in, run with --dump-sv3 and check sv3_raw.json)"), flush=True)
+            self.pre = new
 
     def update(self):
         a = self.args
@@ -1742,6 +2105,8 @@ class State:
                     print(f"[warn] name lookup failed: {exc}", file=sys.stderr)
         self.refresh_overs()
         evs = list(self.events.values())
+        if not any(e.get("tsl") for e in evs):
+            self.refresh_prematch()
         inner, result, title = render_body(evs, self.names, self.teams, self.key, self.heading, self.overs)
         ov_inner, ov_title = render_overlay(evs, self.names, self.teams, self.key, self.heading, self.overs,
                                            self.match_info() if not any(e.get("tsl") for e in evs) else None)
@@ -1765,7 +2130,10 @@ class State:
             except Exception as exc:
                 print(f"[warn] fixture lookup failed: {exc}", file=sys.stderr)
         f, lk = picked if picked else (None, {})
-        return fixture_info(f, lk, self.heading, self.overs)
+        info = fixture_info(f, lk, self.heading, self.overs)
+        info["toss"] = self.pre.get("toss", "")
+        info["xi"] = [(t, names) for t, names in zip((info.get("t1") or "TEAM 1", info.get("t2") or "TEAM 2"), self.pre.get("xi", [])) if names]
+        return info
 
     def loop(self):
         while True:
@@ -1974,7 +2342,10 @@ def main():
     ap.add_argument("--out", help="also write a static dashboard snapshot to this file on every update")
     ap.add_argument("--feed-file", help="offline: use a saved getBallFeeds JSON")
     ap.add_argument("--dump-sv3", action="store_true", help="save raw getSV3 response to sv3_raw.json")
+    ap.add_argument("--ratings", help='JSON of team ratings (1500 = average), e.g. {"nepal": 1480, "uganda": 1390}')
     args = ap.parse_args()
+    if args.ratings:
+        load_ratings(args.ratings)
 
     heading, overs = "", args.overs
     if args.feed_file:

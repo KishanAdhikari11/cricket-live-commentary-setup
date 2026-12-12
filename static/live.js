@@ -19,11 +19,14 @@ function flashBallEvent(){
   const box=document.querySelector('.ballbox');
   if(!el||!box)return;
   const id=el.dataset.ballId||'';
-  // After the 2s flash, keep label as BALL even if the server still sends the event text
+  // text to rest on once the event has flashed: BALL normally, OVER when the over has just finished
+  const idle=el.dataset.idle||'BALL';
+  const cls=(t)=>'lbl'+(t.length>10?' lbl-xs':t.length>7?' lbl-s':'')+' l-'+t.replace(/\s+/g,'');
+  const settle=(node)=>{node.textContent=idle;node.className=cls(idle);};
+  // After the 2s flash, keep label as idle even if the server still sends the event text
   if(window.__settledBallId===id){
-    if(el.textContent.trim()!=='BALL'){
-      el.textContent='BALL';
-      el.className='lbl l-BALL';
+    if(el.textContent.trim()!==idle){
+      settle(el);
     }
     box.classList.remove('fx-four','fx-six','fx-wicket');
     return;
@@ -41,12 +44,13 @@ function flashBallEvent(){
       if(current)current.classList.remove('fx-four','fx-six','fx-wicket');
     },1750);
   }
-  if(el.textContent.trim()!=='BALL'){
+  if(el.textContent.trim()!==idle){
     window.__ballTimer=setTimeout(()=>{
       const current=document.querySelector('.lbl');
       if(current&&current.dataset.ballId===id){
-        current.textContent='BALL';
-        current.className='lbl l-BALL';
+        const now=current.dataset.idle||'BALL';
+        current.textContent=now;
+        current.className=cls(now);
         window.__settledBallId=id;
       }
     },2000);
